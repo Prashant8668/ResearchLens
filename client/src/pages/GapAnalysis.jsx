@@ -21,7 +21,7 @@ import {
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
-import { fetchApi, API_BASE_URL } from '../utils/api';
+import { fetchApi, API_BASE_URL, getAuthHeaders } from '../utils/api';
 
 const CATEGORIES = [
   { id: 'All', label: 'All' },
@@ -48,6 +48,7 @@ export default function GapAnalysis() {
   const [expandedGapIds, setExpandedGapIds] = useState(new Set());
   const [expandedRecIds, setExpandedRecIds] = useState(new Set());
   const [actionSuccessMsg, setActionSuccessMsg] = useState(null);
+  const [actionErrorMsg, setActionErrorMsg] = useState(null);
 
   const loadGaps = useCallback(
     async (isSilent = false) => {
@@ -92,29 +93,38 @@ export default function GapAnalysis() {
   // Trigger on-demand re-analysis
   const handleTriggerReanalysis = async () => {
     if (!projectId || analyzing) return;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
     try {
       setAnalyzing(true);
       setError(null);
-      const token = localStorage.getItem('token');
+      setActionErrorMsg(null);
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`${API_BASE_URL}/api/projects/${projectId}/gaps/analyze`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
+        signal: controller.signal,
       });
 
+      const resJson = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Failed to re-analyze research gaps');
+        throw new Error(resJson.error || 'Failed to re-analyze research gaps');
       }
 
-      setActionSuccessMsg('Gap analysis updated successfully with latest corpus insights.');
-      setTimeout(() => setActionSuccessMsg(null), 4000);
+      const providerNote = resJson.fallbackUsed
+        ? ` (completed via ${resJson.provider || 'fallback'})`
+        : '';
+      setActionSuccessMsg(`Gap analysis updated successfully${providerNote}.`);
+      setTimeout(() => setActionSuccessMsg(null), 5000);
       await loadGaps(true);
     } catch (err) {
-      alert(err.message || 'Error updating gap analysis');
+      if (err.name === 'AbortError') {
+        setActionErrorMsg('Gap analysis timed out while waiting for the AI provider. Please retry.');
+      } else {
+        setActionErrorMsg(err.message || 'Error updating gap analysis');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setAnalyzing(false);
     }
   };
@@ -268,6 +278,18 @@ export default function GapAnalysis() {
       {actionSuccessMsg && (
         <div className="mb-6 p-3 bg-status-success/10 border border-status-success/20 rounded-xl text-xs text-status-success flex items-center gap-2 font-medium">
           <CheckCircle2 size={15} /> {actionSuccessMsg}
+        </div>
+      )}
+
+      {actionErrorMsg && (
+        <div className="mb-6 p-3.5 bg-red-500/10 border border-red-500/25 rounded-xl text-xs text-red-300 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="text-red-400 shrink-0" />
+            <span>{actionErrorMsg}</span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={handleTriggerReanalysis} disabled={analyzing} className="text-xs shrink-0">
+            Retry
+          </Button>
         </div>
       )}
 

@@ -11,6 +11,7 @@ router.use(requireAuth);
 router.get('/', projectController.getProjects);
 router.post('/', projectController.createProject);
 router.get('/:id', projectController.getProjectById);
+router.delete('/:id', projectController.deleteProject);
 
 // --- Paper routes within a project ---
 // GET papers list for a project (ownership enforced in controller)

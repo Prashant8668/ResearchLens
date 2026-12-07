@@ -80,4 +80,6 @@ const recommendationSchema = new mongoose.Schema({
   description: { type: String },
 }, { timestamps: true });
 
+recommendationSchema.index({ projectId: 1, priority: 1, createdAt: -1 });
+
 module.exports = mongoose.model('Recommendation', recommendationSchema);

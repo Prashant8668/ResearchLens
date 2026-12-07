@@ -37,7 +37,7 @@ import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { ProgressBar } from '../components/ui/ProgressBar';
-import { fetchApi, API_BASE_URL } from '../utils/api';
+import { fetchApi, API_BASE_URL, getAuthHeaders } from '../utils/api';
 
 ChartJS.register(
   CategoryScale,
@@ -150,7 +150,6 @@ export default function Trends() {
   };
 
   const handleSavePaperYear = async (paperId) => {
-    const token = localStorage.getItem('token');
     const inputVal = editingYears[paperId];
     let parsedYear = null;
 
@@ -165,12 +164,10 @@ export default function Trends() {
 
     try {
       setSavingPaperId(paperId);
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`${API_BASE_URL}/api/papers/${paperId}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
         body: JSON.stringify({ publicationYear: parsedYear }),
       });
 

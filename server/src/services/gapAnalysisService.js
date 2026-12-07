@@ -419,17 +419,20 @@ function generateDeterministicGapsAndRecommendations(project, papersWithDetails)
  * Prompts Gemini or OpenAI to synthesize grounded observations into high-impact academic gaps.
  */
 async function synthesizeGapsWithAI(project, papersWithDetails) {
-  const papersPayload = papersWithDetails.map((p, idx) => ({
+  // Bound corpus size sent to AI to avoid oversized payloads & latency spikes
+  const MAX_PAPERS_IN_PROMPT = 12;
+  const papersPayload = papersWithDetails.slice(0, MAX_PAPERS_IN_PROMPT).map((p, idx) => ({
     paperIndex: idx + 1,
     paperId: p.id.toString(),
-    title: p.title,
+    title: String(p.title || 'Untitled').slice(0, 180),
     publicationYear: p.publicationYear || 'Unknown Year',
-    researchProblem: p.analysis?.structuredSummary?.researchProblem || 'Not explicitly stated',
-    methodology: p.analysis?.structuredSummary?.methodology || 'Not explicitly stated',
-    keyFindings: (p.analysis?.structuredSummary?.keyFindings || []).slice(0, 3),
-    authorLimitations: (p.analysis?.structuredSummary?.limitations || []).slice(0, 3),
-    textLimitationSnippets: p.textLimitations.slice(0, 2),
-    textFutureWorkSnippets: p.textFutureWork.slice(0, 2),
+    topKeywords: (p.analysis?.extractedKeywords || []).slice(0, 8).map((k) => k.term).filter(Boolean),
+    researchProblem: String(p.analysis?.structuredSummary?.researchProblem || 'Not explicitly stated').slice(0, 450),
+    methodology: String(p.analysis?.structuredSummary?.methodology || 'Not explicitly stated').slice(0, 450),
+    keyFindings: (p.analysis?.structuredSummary?.keyFindings || []).slice(0, 3).map((s) => String(s).slice(0, 220)),
+    authorLimitations: (p.analysis?.structuredSummary?.limitations || []).slice(0, 3).map((s) => String(s).slice(0, 220)),
+    textLimitationSnippets: p.textLimitations.slice(0, 2).map((s) => String(s).slice(0, 300)),
+    textFutureWorkSnippets: p.textFutureWork.slice(0, 2).map((s) => String(s).slice(0, 300)),
   }));
 
   const systemPrompt = `You are an expert academic research strategist analyzing an academic literature corpus for the project "${project.name}" (domain: ${project.domain || 'General Research'}).
@@ -481,19 +484,9 @@ Output raw JSON only. No markdown formatting.`;
 
   const userPrompt = `Here is the analyzed paper corpus (${papersPayload.length} papers):\n\n${JSON.stringify(papersPayload, null, 2)}`;
 
-  let parsed = null;
-  const provider = aiService.getActiveProvider();
-
-  if (provider === 'gemini') {
-    const res = await aiService.callGemini(userPrompt, systemPrompt);
-    parsed = res.parsed;
-  } else if (provider === 'openai') {
-    const res = await aiService.callOpenAI([
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt }
-    ]);
-    parsed = res.parsed;
-  }
+  const aiResponse = await aiService.generateJsonWithAI({ prompt: userPrompt, systemInstruction: systemPrompt });
+  const parsed = aiResponse.parsed;
+  const provider = aiResponse.provider || aiService.getActiveProvider();
 
   if (!parsed || !Array.isArray(parsed.gaps) || parsed.gaps.length === 0) {
     throw new Error('AI output did not contain valid gaps array');
@@ -603,8 +596,18 @@ Output raw JSON only. No markdown formatting.`;
     };
   });
 
-  return { gaps: validatedGaps, recommendations: validatedRecs };
+  return {
+    gaps: validatedGaps,
+    recommendations: validatedRecs,
+    provider,
+    model: aiResponse.model || null,
+    fallbackUsed: Boolean(aiResponse.fallbackUsed),
+    primaryProvider: aiResponse.primaryProvider || provider,
+    fallbackReason: aiResponse.fallbackReason || null,
+  };
 }
+
+const inFlightGapAnalyses = new Set();
 
 /**
  * Execute or update Gap Analysis for a project.
@@ -612,6 +615,14 @@ Output raw JSON only. No markdown formatting.`;
  * Never creates duplicate records. Reuses existing summaries.
  */
 async function runGapAnalysisForProject(projectId, options = {}) {
+  const projectIdStr = String(projectId);
+  if (inFlightGapAnalyses.has(projectIdStr)) {
+    const conflictErr = new Error('Research gap analysis is already in progress for this project.');
+    conflictErr.status = 409;
+    conflictErr.code = 'GAP_ANALYSIS_IN_PROGRESS';
+    throw conflictErr;
+  }
+
   const project = await Project.findById(projectId);
   if (!project) throw new Error('Project not found');
 
@@ -619,6 +630,8 @@ async function runGapAnalysisForProject(projectId, options = {}) {
   if (project.gapAnalysisStatus === 'ANALYZING' && !options.force) {
     return { status: 'ANALYZING', message: 'Analysis is already in progress' };
   }
+
+  inFlightGapAnalyses.add(projectIdStr);
 
   await Project.findByIdAndUpdate(projectId, {
     gapAnalysisStatus: 'ANALYZING',
@@ -678,6 +691,9 @@ async function runGapAnalysisForProject(projectId, options = {}) {
     let finalGaps = [];
     let finalRecs = [];
     let usedProvider = 'deterministic';
+    let usedModel = null;
+    let fallbackUsed = false;
+    let fallbackReason = null;
 
     // 4. Try AI synthesis if provider is configured and not opted out
     if (aiService.isConfigured() && !options.deterministicOnly) {
@@ -685,13 +701,18 @@ async function runGapAnalysisForProject(projectId, options = {}) {
         const aiResult = await synthesizeGapsWithAI(project, papersWithDetails);
         finalGaps = aiResult.gaps;
         finalRecs = aiResult.recommendations;
-        usedProvider = aiService.getActiveProvider();
+        usedProvider = aiResult.provider || aiService.getActiveProvider();
+        usedModel = aiResult.model || null;
+        fallbackUsed = Boolean(aiResult.fallbackUsed);
+        fallbackReason = aiResult.fallbackReason || null;
       } catch (aiErr) {
         console.warn('AI Gap Synthesis encountered error, falling back to deterministic evidence engine:', aiErr.message);
         const fallback = generateDeterministicGapsAndRecommendations(project, papersWithDetails);
         finalGaps = fallback.gaps;
         finalRecs = fallback.recommendations;
         usedProvider = 'deterministic_fallback';
+        fallbackUsed = true;
+        fallbackReason = aiErr.message;
       }
     } else {
       const fallback = generateDeterministicGapsAndRecommendations(project, papersWithDetails);
@@ -740,6 +761,9 @@ async function runGapAnalysisForProject(projectId, options = {}) {
       gaps: savedGaps,
       recommendations: savedRecs,
       provider: usedProvider,
+      model: usedModel,
+      fallbackUsed,
+      fallbackReason,
       lastUpdated: new Date(),
     };
   } catch (err) {
@@ -749,6 +773,8 @@ async function runGapAnalysisForProject(projectId, options = {}) {
       gapAnalysisError: err.message || 'Error executing research gap analysis',
     });
     throw err;
+  } finally {
+    inFlightGapAnalyses.delete(projectIdStr);
   }
 }
 

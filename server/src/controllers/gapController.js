@@ -145,7 +145,12 @@ exports.analyzeGaps = async (req, res) => {
     });
   } catch (error) {
     console.error('analyzeGaps controller error:', error);
-    res.status(500).json({ error: error.message || 'Server error updating research gaps' });
+    const aiService = require('../services/aiService');
+    const statusCode = error.status || 500;
+    res.status(statusCode).json({
+      error: aiService.sanitizeErrorMessage(error.message) || 'Server error updating research gaps',
+      code: error.code || 'GAP_ANALYSIS_FAILED',
+    });
   }
 };
 

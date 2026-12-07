@@ -1,11 +1,13 @@
 
 import React, { useState, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Plus, Folder, Loader, X } from 'lucide-react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Plus, Folder, Loader, X, Trash2, CheckCircle2 } from 'lucide-react';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
+import { DeleteProjectModal } from '../components/DeleteProjectModal';
 import { fetchApi } from '../utils/api';
+import { useAuth } from '../hooks/useAuth';
 
 export default function Projects() {
   const [projects, setProjects] = useState([]);
@@ -19,6 +21,13 @@ export default function Projects() {
   const [createError, setCreateError] = useState(null);
 
   const navigate = useNavigate();
+  const location = useLocation();
+  const { logout } = useAuth();
+
+  const [projectToDelete, setProjectToDelete] = useState(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState(null);
+  const [successMessage, setSuccessMessage] = useState(() => location.state?.notification || null);
 
   const loadProjects = async () => {
     try {
@@ -36,6 +45,30 @@ export default function Projects() {
   useEffect(() => {
     loadProjects();
   }, []);
+
+  useEffect(() => {
+    if (location.state?.notification) {
+      navigate(location.pathname, { replace: true, state: {} });
+    }
+  }, [location.pathname, location.state, navigate]);
+
+  const handleConfirmDelete = async () => {
+    if (!projectToDelete || isDeleting) return;
+    setIsDeleting(true);
+    setDeleteError(null);
+
+    try {
+      await fetchApi(`/api/projects/${projectToDelete._id}`, { method: 'DELETE' });
+      const deletedId = projectToDelete._id;
+      setProjects((prev) => prev.filter((p) => p._id !== deletedId));
+      setProjectToDelete(null);
+      setSuccessMessage('Research project deleted successfully.');
+    } catch (err) {
+      setDeleteError(err.message || 'Failed to delete project');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   const handleCreateProject = async (e) => {
     e.preventDefault();
@@ -73,6 +106,23 @@ export default function Projects() {
         </Button>
       </div>
       
+      {successMessage && (
+        <div className="p-4 mb-6 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-400 flex items-center justify-between gap-3">
+          <span className="flex items-center gap-2 text-sm font-medium">
+            <CheckCircle2 size={18} className="shrink-0" />
+            {successMessage}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSuccessMessage(null)}
+            aria-label="Dismiss notification"
+            className="text-emerald-400/80 hover:text-emerald-300 transition-colors"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
       {error && (
         <div className="p-4 mb-8 bg-red-500/10 border border-red-500/20 rounded-xl text-red-400 flex items-center justify-between">
           <span>{error}</span>
@@ -80,9 +130,8 @@ export default function Projects() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => {
-                localStorage.removeItem('token');
-                localStorage.removeItem('user');
+              onClick={async () => {
+                await logout();
                 navigate('/login');
               }}
             >
@@ -106,14 +155,28 @@ export default function Projects() {
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-8">
           {projects.map(proj => (
             <Card key={proj._id} className="p-6 flex flex-col hover:-translate-y-1 transition-all duration-300 hover:shadow-lg border-dark-border">
-              <div className="flex items-start gap-4 mb-6">
-                <div className="p-3.5 bg-brand-primary/10 text-brand-primary rounded-2xl border border-brand-primary/20 shadow-sm">
-                  <Folder size={28} />
+              <div className="flex items-start justify-between gap-3 mb-6">
+                <div className="flex items-start gap-4 min-w-0">
+                  <div className="p-3.5 bg-brand-primary/10 text-brand-primary rounded-2xl border border-brand-primary/20 shadow-sm shrink-0">
+                    <Folder size={28} />
+                  </div>
+                  <div className="pt-1 min-w-0">
+                    <h3 className="font-bold text-text-primary text-lg leading-tight mb-1 truncate">{proj.name}</h3>
+                    <p className="text-sm font-medium text-text-muted truncate">{proj.domain || 'General Research'}</p>
+                  </div>
                 </div>
-                <div className="pt-1 min-w-0">
-                  <h3 className="font-bold text-text-primary text-lg leading-tight mb-1 truncate">{proj.name}</h3>
-                  <p className="text-sm font-medium text-text-muted truncate">{proj.domain || 'General Research'}</p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteError(null);
+                    setProjectToDelete(proj);
+                  }}
+                  aria-label={`Delete project ${proj.name}`}
+                  title="Delete Project"
+                  className="p-2 rounded-lg text-text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
+                >
+                  <Trash2 size={18} />
+                </button>
               </div>
               <div className="flex items-center justify-between text-sm text-text-secondary mb-8 bg-dark-elevated p-4 rounded-xl border border-dark-border">
                 <span className="font-bold text-text-primary text-xs tracking-wider uppercase">{proj.status || 'PENDING'}</span>
@@ -171,6 +234,19 @@ export default function Projects() {
           </Card>
         </div>
       )}
+
+      <DeleteProjectModal
+        project={projectToDelete}
+        isDeleting={isDeleting}
+        error={deleteError}
+        onCancel={() => {
+          if (!isDeleting) {
+            setDeleteError(null);
+            setProjectToDelete(null);
+          }
+        }}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

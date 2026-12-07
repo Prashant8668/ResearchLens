@@ -5,7 +5,7 @@ import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { useParams } from 'react-router-dom';
 import { AuthContext } from '../contexts/AuthContext';
-import { API_BASE_URL } from '../utils/api';
+import { API_BASE_URL, getAuthHeaders } from '../utils/api';
 
 const MAX_PDF_SIZE_MB = 25;
 const MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024;
@@ -66,13 +66,11 @@ export default function UploadAnalyze() {
     : null;
 
   const pollStatus = useCallback(async (dbId, localId) => {
-    if (!dbId || !localId) return;
-    const token = localStorage.getItem('token');
-
     const poll = async () => {
       try {
+        const headers = await getAuthHeaders();
         const res = await fetch(`${API_BASE_URL}/api/papers/${dbId}`, {
-          headers: { Authorization: 'Bearer ' + token },
+          headers,
         });
         if (!res.ok) return;
         const paper = await res.json();
@@ -118,10 +116,10 @@ export default function UploadAnalyze() {
     setSelectedPaperId(paper.id);
     if (!paper.extractedText && paper.dbId) {
       setLoadingPaperId(paper.id);
-      const token = localStorage.getItem('token');
       try {
+        const headers = await getAuthHeaders();
         const res = await fetch(`${API_BASE_URL}/api/papers/${paper.dbId}`, {
-          headers: { Authorization: 'Bearer ' + token },
+          headers,
         });
         if (res.ok) {
           const fresh = await res.json();
@@ -162,9 +160,9 @@ export default function UploadAnalyze() {
     let isMounted = true;
     const fetchExistingPapers = async () => {
       try {
-        const token = localStorage.getItem('token');
+        const headers = await getAuthHeaders();
         const res = await fetch(`${API_BASE_URL}/api/projects/${projectId}/papers`, {
-          headers: { Authorization: 'Bearer ' + token },
+          headers,
         });
         if (!res.ok) return;
         const data = await res.json();
@@ -246,10 +244,10 @@ export default function UploadAnalyze() {
     validPapers.forEach(p => formData.append('pdfs', p.file));
 
     try {
-      const token = localStorage.getItem('token');
+      const headers = await getAuthHeaders();
       const response = await fetch(`${API_BASE_URL}/api/projects/${projectId}/papers`, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token },
+        headers,
         body: formData,
       });
 
@@ -309,14 +307,14 @@ export default function UploadAnalyze() {
 
   const handleRetry = async (paper) => {
     if (!paper || !paper.dbId) return;
-    const token = localStorage.getItem('token');
 
     setPapers(prev => prev.map(p => p.id === paper.id ? { ...p, status: 'QUEUED', error: null } : p));
 
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch(`${API_BASE_URL}/api/papers/${paper.dbId}/retry`, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token },
+        headers,
       });
       if (res.ok) {
         pollStatus(paper.dbId, paper.id);
@@ -331,11 +329,11 @@ export default function UploadAnalyze() {
 
   const handleReprocess = async (paper) => {
     if (!paper || !paper.dbId) return;
-    const token = localStorage.getItem('token');
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch(`${API_BASE_URL}/api/papers/${paper.dbId}/reprocess`, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token },
+        headers,
       });
       if (res.ok) {
         if (typeof window !== 'undefined') {
@@ -379,18 +377,15 @@ export default function UploadAnalyze() {
 
     const targetDbId = paperToDelete.dbId;
     const targetLocalId = paperToDelete.id;
-    const token = localStorage.getItem('token');
 
     setIsDeleting(true);
     setDeleteError(null);
 
     try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`${API_BASE_URL}/api/papers/${targetDbId}`, {
         method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
       });
 
       const data = await res.json().catch(() => ({}));

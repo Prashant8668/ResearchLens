@@ -7,8 +7,7 @@ jest.setTimeout(30000);
 const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const bcrypt = require('bcrypt');
-const jwt = require('jsonwebtoken');
+const { setupFirebaseTokenMock } = require('./helpers/firebaseTestAuth');
 
 // Mock axios for NLP service calls
 jest.mock('axios');
@@ -31,13 +30,10 @@ let project2Id;
 let paper1Id;
 let paper2Id;
 
-const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_for_tests_only';
-
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
   await mongoose.connect(mongoServer.getUri());
 
-  process.env.JWT_SECRET = JWT_SECRET;
   process.env.SIMILARITY_HIGH_THRESHOLD = '0.60';
   process.env.SIMILARITY_MODERATE_THRESHOLD = '0.30';
 
@@ -48,25 +44,18 @@ beforeAll(async () => {
   PaperAnalysis = require('../src/models/PaperAnalysis');
   SimilarityResult = require('../src/models/SimilarityResult');
 
-  // Create test users
-  const salt = await bcrypt.genSalt(10);
-  const passwordHash = await bcrypt.hash('Password123', salt);
-
-  const user1 = await User.create({
-    name: 'Researcher One',
-    email: 'researcher1_p8@example.com',
-    password: passwordHash,
+  user1Token = 'firebase-p8-token-1';
+  user2Token = 'firebase-p8-token-2';
+  setupFirebaseTokenMock({
+    [user1Token]: { uid: 'uid-p8-1', email: 'researcher1_p8@example.com', name: 'Researcher One', email_verified: true },
+    [user2Token]: { uid: 'uid-p8-2', email: 'researcher2_p8@example.com', name: 'Researcher Two', email_verified: true },
   });
-  user1Id = user1._id;
-  user1Token = jwt.sign({ id: user1._id, email: user1.email }, JWT_SECRET, { expiresIn: '1h' });
 
-  const user2 = await User.create({
-    name: 'Researcher Two',
-    email: 'researcher2_p8@example.com',
-    password: passwordHash,
-  });
-  user2Id = user2._id;
-  user2Token = jwt.sign({ id: user2._id, email: user2.email }, JWT_SECRET, { expiresIn: '1h' });
+  const me1 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user1Token}`);
+  user1Id = new mongoose.Types.ObjectId(me1.body.user.id);
+
+  const me2 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user2Token}`);
+  user2Id = new mongoose.Types.ObjectId(me2.body.user.id);
 
   // Create projects
   const proj1 = await Project.create({

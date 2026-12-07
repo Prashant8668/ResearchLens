@@ -10,4 +10,7 @@ const trendResultSchema = new mongoose.Schema({
   status: { type: String, enum: ['High', 'Medium', 'Low', 'Increasing', 'Stable', 'Decreasing', 'Newly Observed', 'Insufficient Data'] },
   insight: { type: String }
 }, { timestamps: true });
+
+trendResultSchema.index({ projectId: 1, topic: 1 });
+
 module.exports = mongoose.model('TrendResult', trendResultSchema);

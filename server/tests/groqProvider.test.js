@@ -20,7 +20,7 @@
 const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const bcrypt = require('bcrypt');
+const { setupFirebaseTokenMock } = require('./helpers/firebaseTestAuth');
 
 jest.mock('axios');
 jest.mock('@google/genai');
@@ -63,15 +63,18 @@ beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
   await mongoose.connect(mongoServer.getUri());
 
-  const salt = await bcrypt.genSalt(10);
-  const passwordHash = await bcrypt.hash('Password123', salt);
+  userToken = 'firebase-groq-token';
+  setupFirebaseTokenMock({
+    [userToken]: {
+      uid: 'uid-groq-test',
+      email: 'groq_test@example.com',
+      name: 'Groq Test User',
+      email_verified: true,
+    },
+  });
 
-  const user = new User({ name: 'Groq Test User', email: 'groq_test@example.com', password: passwordHash });
-  await user.save();
-  userId = user._id;
-
-  const loginRes = await request(app).post('/api/auth/login').send({ email: 'groq_test@example.com', password: 'Password123' });
-  userToken = loginRes.body.token;
+  const meRes = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${userToken}`);
+  userId = meRes.body.user.id;
 
   const project = new Project({ name: 'Groq Evaluation Project', userId });
   await project.save();
@@ -105,6 +108,8 @@ beforeEach(async () => {
   process.env.GROQ_MODEL = 'openai/gpt-oss-120b';
   process.env.GEMINI_API_KEY = 'test_gemini_secret_key_67890';
   process.env.GEMINI_MODEL = 'gemini-2.5-flash';
+  process.env.AI_FALLBACK_PROVIDER = 'gemini';
+  process.env.AI_RETRY_BASE_DELAY_MS = '1';
 });
 
 afterEach(() => {

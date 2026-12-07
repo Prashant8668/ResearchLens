@@ -1,40 +1,32 @@
-﻿const request = require('supertest');
+const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const app = require('../src/app');
 const User = require('../src/models/User');
 const Project = require('../src/models/Project');
-const bcrypt = require('bcrypt');
+const { setupFirebaseTokenMock, buildFakeHs256Jwt } = require('./helpers/firebaseTestAuth');
 
 let mongoServer;
-let token1, token2;
-let user1Id, user2Id;
-let project1Id;
+const token1 = 'firebase-api-token-1';
+const token2 = 'firebase-api-token-2';
+let firebaseAuthMock;
 
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
   const uri = mongoServer.getUri();
   await mongoose.connect(uri);
-  
-  const salt = await bcrypt.genSalt(10);
-  const pass = await bcrypt.hash('password123', salt);
-  
-  const user1 = new User({ email: 'u1@t.com', password: pass, name: 'U1' });
-  await user1.save();
-  user1Id = user1._id;
-  
-  const user2 = new User({ email: 'u2@t.com', password: pass, name: 'U2' });
-  await user2.save();
-  user2Id = user2._id;
-  
-  const res1 = await request(app).post('/api/auth/login').send({ email: 'u1@t.com', password: 'password123' });
-  token1 = res1.body.token;
-  
-  const res2 = await request(app).post('/api/auth/login').send({ email: 'u2@t.com', password: 'password123' });
-  token2 = res2.body.token;
+
+  firebaseAuthMock = setupFirebaseTokenMock({
+    [token1]: { uid: 'uid-api-u1', email: 'u1@t.com', name: 'U1', email_verified: true },
+    [token2]: { uid: 'uid-api-u2', email: 'u2@t.com', name: 'U2', email_verified: true },
+  });
+
+  await request(app).get('/api/auth/me').set('Authorization', 'Bearer ' + token1);
+  await request(app).get('/api/auth/me').set('Authorization', 'Bearer ' + token2);
 });
 
 afterAll(async () => {
+  if (firebaseAuthMock?.spy) firebaseAuthMock.spy.mockRestore();
   await mongoose.disconnect();
   await mongoServer.stop();
 });
@@ -43,51 +35,58 @@ afterEach(async () => {
   await Project.deleteMany({});
 });
 
-describe('API Endpoints', () => {
-  describe('Auth Routes', () => {
-    it('should register a new user', async () => {
-      const res = await request(app)
+describe('API Endpoints (Firebase Auth Only)', () => {
+  describe('Legacy Auth Removal & Firebase Me Route', () => {
+    it('should return 404 for removed legacy /api/auth/register and /api/auth/login', async () => {
+      const reg = await request(app)
         .post('/api/auth/register')
         .send({ email: 'test_new@test.com', password: 'password123', name: 'Test User' });
-      expect(res.statusCode).toEqual(201);
-      expect(res.body).toHaveProperty('token');
-      expect(res.body.user).not.toHaveProperty('password');
-    });
+      expect(reg.statusCode).toEqual(404);
 
-    it('should login a user', async () => {
-      const res = await request(app)
+      const login = await request(app)
         .post('/api/auth/login')
         .send({ email: 'u1@t.com', password: 'password123' });
-      expect(res.statusCode).toEqual(200);
-      expect(res.body).toHaveProperty('token');
+      expect(login.statusCode).toEqual(404);
     });
-    
-    it('should fail login with bad password', async () => {
-      const res = await request(app).post('/api/auth/login').send({ email: 'u1@t.com', password: 'wrong' });
-      expect(res.statusCode).toEqual(401);
+
+    it('should return authenticated Firebase user profile from GET /api/auth/me', async () => {
+      const res = await request(app)
+        .get('/api/auth/me')
+        .set('Authorization', 'Bearer ' + token1);
+      expect(res.statusCode).toEqual(200);
+      expect(res.body.user.uid).toEqual('uid-api-u1');
+      expect(res.body.user.authType).toEqual('firebase');
+      expect(res.body.user).not.toHaveProperty('password');
     });
   });
 
-  describe('JWT Middleware', () => {
+  describe('Firebase Auth Middleware', () => {
     it('should reject missing token', async () => {
       const res = await request(app).get('/api/projects');
       expect(res.statusCode).toEqual(401);
     });
-    it('should reject invalid token', async () => {
+
+    it('should reject invalid token and forged HS256 JWT', async () => {
       const res = await request(app).get('/api/projects').set('Authorization', 'Bearer invalidtoken');
       expect(res.statusCode).toEqual(401);
+
+      const forgedRes = await request(app)
+        .get('/api/projects')
+        .set('Authorization', 'Bearer ' + buildFakeHs256Jwt({ id: 'u1' }));
+      expect(forgedRes.statusCode).toEqual(401);
     });
   });
 
   describe('Project Routes & Authorization', () => {
-    it('should create a project attached to authenticated user', async () => {
+    it('should create a project attached to authenticated Firebase user', async () => {
       const res = await request(app)
         .post('/api/projects')
         .set('Authorization', 'Bearer ' + token1)
         .send({ name: 'My Research', domain: 'AI' });
       expect(res.statusCode).toEqual(201);
       expect(res.body.name).toEqual('My Research');
-      project1Id = res.body._id;
+      const u1 = await User.findOne({ firebaseUid: 'uid-api-u1' });
+      expect(res.body.userId).toEqual(u1._id.toString());
     });
 
     it('should fetch user specific projects', async () => {
@@ -100,7 +99,7 @@ describe('API Endpoints', () => {
     it('should forbid user2 from accessing user1 project', async () => {
       const createRes = await request(app).post('/api/projects').set('Authorization', 'Bearer ' + token1).send({ name: 'P1' });
       const pId = createRes.body._id;
-      
+
       const res = await request(app).get('/api/projects/' + pId).set('Authorization', 'Bearer ' + token2);
       expect(res.statusCode).toEqual(403);
     });

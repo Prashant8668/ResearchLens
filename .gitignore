@@ -25,6 +25,7 @@ uploads/*
 !uploads/.gitkeep
 db_backup.json
 *.json.bak
+server/backups/
 
 # OS files
 .DS_Store

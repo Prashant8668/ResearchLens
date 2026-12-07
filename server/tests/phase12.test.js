@@ -12,8 +12,7 @@ jest.setTimeout(45000);
 const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const bcrypt = require('bcrypt');
-const jwt = require('jsonwebtoken');
+const { setupFirebaseTokenMock } = require('./helpers/firebaseTestAuth');
 const { execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -41,8 +40,6 @@ let projectUser2Id;
 let paper1Id;
 let paper2Id;
 
-const JWT_SECRET = process.env.JWT_SECRET || 'phase12_test_jwt_secret';
-
 // Helper to execute client/src/utils/generatePdfReport.js via native Node ESM
 function runPdfGenerator(reportPayload) {
   const tmpJsonPath = path.resolve(__dirname, 'temp_report_test.json');
@@ -66,8 +63,6 @@ beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
   await mongoose.connect(mongoServer.getUri());
 
-  process.env.JWT_SECRET = JWT_SECRET;
-
   app = require('../src/app');
   User = require('../src/models/User');
   Project = require('../src/models/Project');
@@ -78,25 +73,18 @@ beforeAll(async () => {
   GapResult = require('../src/models/GapResult');
   Recommendation = require('../src/models/Recommendation');
 
-  // Create test users
-  const salt = await bcrypt.genSalt(10);
-  const passwordHash = await bcrypt.hash('Secret1234', salt);
-
-  const user1 = await User.create({
-    name: 'Researcher User1',
-    email: 'user1_phase12@test.com',
-    password: passwordHash,
+  user1Token = 'firebase-p12-token-1';
+  user2Token = 'firebase-p12-token-2';
+  setupFirebaseTokenMock({
+    [user1Token]: { uid: 'uid-p12-1', email: 'user1_phase12@test.com', name: 'Researcher User1', email_verified: true },
+    [user2Token]: { uid: 'uid-p12-2', email: 'user2_phase12@test.com', name: 'Researcher User2', email_verified: true },
   });
-  user1Id = user1._id;
-  user1Token = jwt.sign({ id: user1._id.toString() }, JWT_SECRET, { expiresIn: '1h' });
 
-  const user2 = await User.create({
-    name: 'Researcher User2',
-    email: 'user2_phase12@test.com',
-    password: passwordHash,
-  });
-  user2Id = user2._id;
-  user2Token = jwt.sign({ id: user2._id.toString() }, JWT_SECRET, { expiresIn: '1h' });
+  const me1 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user1Token}`);
+  user1Id = new mongoose.Types.ObjectId(me1.body.user.id);
+
+  const me2 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user2Token}`);
+  user2Id = new mongoose.Types.ObjectId(me2.body.user.id);
 
   // 1. Populated Multi-Paper Project (User 1)
   const projMulti = await Project.create({
@@ -345,7 +333,26 @@ describe('Phase 12 — PDF Research Report API & Content Integrity', () => {
   describe('Multi-Paper Project Consolidated Report Data', () => {
     let reportData;
 
-    beforeAll(async () => {
+    // Helper to execute client/src/utils/generatePdfReport.js via native Node ESM
+function runPdfGenerator(reportPayload) {
+  const tmpJsonPath = path.resolve(__dirname, 'temp_report_test.json');
+  fs.writeFileSync(tmpJsonPath, JSON.stringify(reportPayload), 'utf-8');
+  const runnerPath = path.resolve(__dirname, 'pdfRunner.mjs');
+
+  try {
+    const output = execSync(`node "${runnerPath}" "${tmpJsonPath}"`, {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf-8',
+    });
+    return JSON.parse(output.trim());
+  } finally {
+    if (fs.existsSync(tmpJsonPath)) {
+      try { fs.unlinkSync(tmpJsonPath); } catch (_) {}
+    }
+  }
+}
+
+beforeAll(async () => {
       const res = await request(app)
         .get(`/api/projects/${projectMultiId}/report`)
         .set('Authorization', `Bearer ${user1Token}`);

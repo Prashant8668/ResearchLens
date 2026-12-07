@@ -29,7 +29,7 @@ import {
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
-import { fetchApi, API_BASE_URL } from '../utils/api';
+import { fetchApi, API_BASE_URL, getAuthHeaders } from '../utils/api';
 
 export default function Recommendations() {
   const { projectId } = useParams();
@@ -43,6 +43,7 @@ export default function Recommendations() {
   const [selectedPriority, setSelectedPriority] = useState('All');
   const [expandedRecIds, setExpandedRecIds] = useState(new Set());
   const [actionSuccessMsg, setActionSuccessMsg] = useState(null);
+  const [actionErrorMsg, setActionErrorMsg] = useState(null);
 
   const loadRecommendations = useCallback(
     async (isSilent = false) => {
@@ -87,29 +88,35 @@ export default function Recommendations() {
   // Trigger fresh generation
   const handleGenerateRecommendations = async () => {
     if (!projectId || generating) return;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
     try {
       setGenerating(true);
       setError(null);
-      const token = localStorage.getItem('token');
+      setActionErrorMsg(null);
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`${API_BASE_URL}/api/projects/${projectId}/recommendations/generate`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
+        signal: controller.signal,
       });
 
+      const resJson = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || 'Failed to generate research recommendations');
+        throw new Error(resJson.error || 'Failed to generate research recommendations');
       }
 
       setActionSuccessMsg('Research recommendations successfully updated from latest project corpus.');
       setTimeout(() => setActionSuccessMsg(null), 4000);
       await loadRecommendations(true);
     } catch (err) {
-      alert(err.message || 'Error generating recommendations');
+      if (err.name === 'AbortError') {
+        setActionErrorMsg('Recommendation synthesis timed out while waiting for the AI provider. Please retry.');
+      } else {
+        setActionErrorMsg(err.message || 'Error generating recommendations');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setGenerating(false);
     }
   };
@@ -181,6 +188,18 @@ export default function Recommendations() {
         <div className="p-4 bg-status-success/10 border border-status-success/20 rounded-xl text-status-success text-sm flex items-center gap-2 animate-fadeIn">
           <CheckCircle2 size={16} className="shrink-0" />
           <span>{actionSuccessMsg}</span>
+        </div>
+      )}
+
+      {actionErrorMsg && (
+        <div className="p-4 bg-red-500/10 border border-red-500/25 rounded-xl text-red-300 text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={15} className="text-red-400 shrink-0" />
+            <span>{actionErrorMsg}</span>
+          </div>
+          <Button variant="secondary" size="sm" onClick={handleGenerateRecommendations} disabled={generating} className="text-xs shrink-0">
+            Retry
+          </Button>
         </div>
       )}
 

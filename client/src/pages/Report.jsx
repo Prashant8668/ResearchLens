@@ -147,9 +147,9 @@ export default function Report() {
       content += `\n`;
     }
 
-    const modelLabel = summary?.model?.toLowerCase()?.includes('gemini')
+    const modelLabel = (summary?.provider === 'gemini' || summary?.model?.toLowerCase()?.includes('gemini'))
       ? 'Gemini'
-      : (summary?.model?.toLowerCase()?.includes('llama') || summary?.model?.toLowerCase()?.includes('groq') || summary?.model?.toLowerCase()?.includes('gpt-oss') || summary?.model?.toLowerCase()?.includes('qwen') ? 'Groq' : (summary?.model || 'AI'));
+      : (summary?.provider === 'groq' || summary?.model?.toLowerCase()?.includes('llama') || summary?.model?.toLowerCase()?.includes('groq') || summary?.model?.toLowerCase()?.includes('gpt-oss') || summary?.model?.toLowerCase()?.includes('qwen') ? 'Groq' : (summary?.model || 'AI'));
     content += `## 3. AI-Powered Structured Summary (${modelLabel})\n`;
     if (!summary) {
       content += `_Structured summary has not been generated for this document yet._\n`;

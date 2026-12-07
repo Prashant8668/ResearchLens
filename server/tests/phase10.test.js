@@ -7,8 +7,7 @@ jest.setTimeout(90000);
 const request = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const bcrypt = require('bcrypt');
-const jwt = require('jsonwebtoken');
+const { setupFirebaseTokenMock } = require('./helpers/firebaseTestAuth');
 
 let mongoServer;
 let app;
@@ -19,6 +18,8 @@ let PaperAnalysis;
 let GapResult;
 let Recommendation;
 const { runGapAnalysisForProject } = require('../src/services/gapAnalysisService');
+const aiService = require('../src/services/aiService');
+let originalIsConfigured;
 
 let user1Token;
 let user2Token;
@@ -32,13 +33,11 @@ let projectUser2Id;
 let paper1Id;
 let paper2Id;
 
-const JWT_SECRET = process.env.JWT_SECRET || 'phase10_test_jwt_secret';
-
 beforeAll(async () => {
+  originalIsConfigured = aiService.isConfigured;
+  aiService.isConfigured = () => false;
   mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
   await mongoose.connect(mongoServer.getUri());
-
-  process.env.JWT_SECRET = JWT_SECRET;
 
   app = require('../src/app');
   User = require('../src/models/User');
@@ -48,25 +47,18 @@ beforeAll(async () => {
   GapResult = require('../src/models/GapResult');
   Recommendation = require('../src/models/Recommendation');
 
-  // Create test users
-  const salt = await bcrypt.genSalt(10);
-  const passwordHash = await bcrypt.hash('Password123', salt);
-
-  const user1 = await User.create({
-    name: 'Gap Analyst One',
-    email: 'analyst1_p10@example.com',
-    password: passwordHash,
+  user1Token = 'firebase-p10-token-1';
+  user2Token = 'firebase-p10-token-2';
+  setupFirebaseTokenMock({
+    [user1Token]: { uid: 'uid-p10-1', email: 'analyst1_p10@example.com', name: 'Gap Analyst One', email_verified: true },
+    [user2Token]: { uid: 'uid-p10-2', email: 'analyst2_p10@example.com', name: 'Gap Analyst Two', email_verified: true },
   });
-  user1Id = user1._id;
-  user1Token = jwt.sign({ id: user1._id, email: user1.email }, JWT_SECRET, { expiresIn: '1h' });
 
-  const user2 = await User.create({
-    name: 'Gap Analyst Two',
-    email: 'analyst2_p10@example.com',
-    password: passwordHash,
-  });
-  user2Id = user2._id;
-  user2Token = jwt.sign({ id: user2._id, email: user2.email }, JWT_SECRET, { expiresIn: '1h' });
+  const me1 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user1Token}`);
+  user1Id = new mongoose.Types.ObjectId(me1.body.user.id);
+
+  const me2 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${user2Token}`);
+  user2Id = new mongoose.Types.ObjectId(me2.body.user.id);
 
   // 1. Corpus Project (2 papers with real structured analysis and future work sections)
   const projCorpus = await Project.create({
@@ -212,6 +204,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  aiService.isConfigured = originalIsConfigured;
   await mongoose.disconnect();
   if (mongoServer) await mongoServer.stop();
 });

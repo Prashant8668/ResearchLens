@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const axios = require('axios');
+const mongoose = require('mongoose');
 const Paper = require('../models/Paper');
 const PaperAnalysis = require('../models/PaperAnalysis');
 const Project = require('../models/Project');
@@ -123,9 +124,9 @@ const triggerProcessing = async (paper) => {
         processingError: null,
       });
 
-      // Phase 7: trigger structured AI summarization if active provider is configured
-      if (aiService.isConfigured()) {
-        generateAndPersistSummary(paper._id, paper.projectId, extractedText).catch((aiErr) => {
+      // Phase 7: trigger structured AI summarization (Groq primary + Gemini fallback)
+      if (aiService.isSummaryConfigured()) {
+        generateAndPersistSummary(paper._id, paper.projectId, extractedText, { paperTitle: cleanTitle }).catch((aiErr) => {
           console.warn('Background AI summarization failed for paper', paper._id, ':', aiErr.message);
         });
       }
@@ -163,10 +164,16 @@ const triggerProcessing = async (paper) => {
     } else if (err.message) {
       errorMsg = err.message;
     }
-    await Paper.findByIdAndUpdate(paper._id, {
-      status: 'FAILED',
-      processingError: errorMsg,
-    });
+    try {
+      if (mongoose.connection.readyState === 1) {
+        await Paper.findByIdAndUpdate(paper._id, {
+          status: 'FAILED',
+          processingError: errorMsg,
+        });
+      }
+    } catch (_) {
+      // Connection closed during shutdown or test teardown
+    }
   }
 };
 
@@ -255,28 +262,64 @@ const extractAndPersistKeywords = async (paperId, projectId, text, topN = 50) =>
   }
 };
 
-// Phase 7: Generate structured summary with OpenAI and persist to PaperAnalysis
-const generateAndPersistSummary = async (paperId, projectId, text, options = {}) => {
-  try {
-    await PaperAnalysis.findOneAndUpdate(
-      { paperId },
-      {
-        paperId,
-        projectId,
-        summaryStatus: 'GENERATING',
-        summaryError: null,
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+function inferProviderFromModel(model) {
+  if (!model || typeof model !== 'string') return aiService.getActiveProvider();
+  const lower = model.toLowerCase();
+  if (lower.includes('gemini')) return 'gemini';
+  if (lower.includes('llama') || lower.includes('mixtral') || lower.includes('qwen') || lower.includes('groq') || lower.includes('gpt-oss')) return 'groq';
+  if (lower.includes('gpt-4') || lower.includes('openai')) return 'openai';
+  return aiService.getActiveProvider();
+}
 
-    const result = await aiService.generateStructuredSummary(text, options);
+// Phase 7: Generate structured summary and persist to PaperAnalysis (protecting any existing completed summary)
+const generateAndPersistSummary = async (paperId, projectId, text, options = {}) => {
+  const existingAnalysis = await PaperAnalysis.findOne({ paperId });
+  const hasCompletedCache = Boolean(
+    existingAnalysis &&
+    existingAnalysis.summaryStatus === 'COMPLETED' &&
+    existingAnalysis.structuredSummary?.researchProblem
+  );
+
+  const summaryPrimary = aiService.getSummaryProvider(options);
+  const summaryFallback = aiService.getSummaryFallbackProvider(summaryPrimary, options);
+  const summaryOptions = {
+    ...options,
+    provider: summaryPrimary,
+    fallbackProvider: summaryFallback,
+    noFallback: options.noFallback || !summaryFallback,
+  };
+
+  try {
+    if (!hasCompletedCache) {
+      await PaperAnalysis.findOneAndUpdate(
+        { paperId },
+        {
+          paperId,
+          projectId,
+          summaryStatus: 'GENERATING',
+          summaryError: null,
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+    }
+
+    const result = await aiService.generateStructuredSummary(text, summaryOptions);
+    const actualProvider = result.provider || result.structuredSummary?.provider || inferProviderFromModel(result.structuredSummary?.model);
+    const actualModel = result.structuredSummary?.model || aiService.getModelForProvider(actualProvider);
+    const tokenUsage = result.tokenUsage || aiService.normalizeTokenUsage(result.usage) || null;
 
     const updated = await PaperAnalysis.findOneAndUpdate(
       { paperId },
       {
         paperId,
         projectId,
-        structuredSummary: result.structuredSummary,
+        structuredSummary: {
+          ...result.structuredSummary,
+          provider: actualProvider,
+        },
+        aiProvider: actualProvider,
+        aiModel: actualModel,
+        tokenUsage,
         summaryStatus: 'COMPLETED',
         summaryError: null,
         summary: result.structuredSummary.researchProblem + ' ' + result.structuredSummary.objective,
@@ -285,19 +328,28 @@ const generateAndPersistSummary = async (paperId, projectId, text, options = {})
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
-    return { success: true, analysis: updated, aiResult: result };
+    return {
+      success: true,
+      analysis: updated,
+      aiResult: result,
+      preservedExistingCache: false,
+    };
   } catch (err) {
-    const errorMsg = err.message || 'Failed to generate AI summary';
-    await PaperAnalysis.findOneAndUpdate(
-      { paperId },
-      {
-        paperId,
-        projectId,
-        summaryStatus: 'FAILED',
-        summaryError: errorMsg,
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const errorMsg = aiService.sanitizeErrorMessage(err.message) || 'Failed to generate AI summary';
+    // Never overwrite a valid COMPLETED summary when regeneration fails
+    if (!hasCompletedCache) {
+      await PaperAnalysis.findOneAndUpdate(
+        { paperId },
+        {
+          paperId,
+          projectId,
+          summaryStatus: 'FAILED',
+          summaryError: errorMsg,
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true }
+      );
+    }
+    err.existingSummaryPreserved = hasCompletedCache;
     throw err;
   }
 };
@@ -500,6 +552,8 @@ exports.getProjectAnalysis = async (req, res) => {
     const paperAnalyses = validAnalyses.map(a => {
       const p = paperMap[a.paperId.toString()];
       const cleanKeywords = normalizeAndCapKeywords(a.extractedKeywords);
+      const paperSummary = a.structuredSummary;
+      const paperProvider = paperSummary?.provider || a.aiProvider || (paperSummary?.model ? inferProviderFromModel(paperSummary.model) : null);
       return {
         paperId: a.paperId,
         title: getCleanPaperTitle(p),
@@ -507,7 +561,10 @@ exports.getProjectAnalysis = async (req, res) => {
         keywordsCount: cleanKeywords.length,
         keywordsExtractedAt: a.keywordsExtractedAt,
         extractedKeywords: cleanKeywords,
-        structuredSummary: a.structuredSummary || null,
+        structuredSummary: paperSummary || null,
+        aiProvider: paperProvider,
+        aiModel: paperSummary?.model || a.aiModel || null,
+        tokenUsage: a.tokenUsage || null,
         summaryStatus: a.summaryStatus || 'NOT_STARTED',
         summaryError: a.summaryError || null,
       };
@@ -559,14 +616,26 @@ exports.getProjectAnalysis = async (req, res) => {
       paperAnalyses,
       aiProvider: aiService.getActiveProvider(),
       aiModel: aiService.getActiveModel(),
+      summaryProvider: aiService.getSummaryProvider(),
+      summaryModel: aiService.getSummaryModel(),
     });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
   }
 };
 
+const inFlightSummaryRequests = new Set();
+
 // POST /api/papers/:id/summary — generate AI structured summary
 exports.generateSummary = async (req, res) => {
+  const paperIdStr = String(req.params.id || '');
+  if (inFlightSummaryRequests.has(paperIdStr)) {
+    return res.status(409).json({
+      error: 'Summary generation is already in progress for this paper.',
+      summaryStatus: 'GENERATING',
+    });
+  }
+
   try {
     const paper = await getOwnedPaper(req.params.id, req.user.id);
     if (!paper) return res.status(404).json({ error: 'Paper not found' });
@@ -575,10 +644,41 @@ exports.generateSummary = async (req, res) => {
       return res.status(400).json({ error: 'Paper has no extractable text to summarize' });
     }
 
+    const forceRegenerate = Boolean(req.body?.forceRegenerate);
+    const existingAnalysis = await PaperAnalysis.findOne({ paperId: paper._id });
+
+    // Return cached completed summary unless user explicitly requests regeneration
+    if (
+      !forceRegenerate &&
+      existingAnalysis &&
+      existingAnalysis.summaryStatus === 'COMPLETED' &&
+      existingAnalysis.structuredSummary?.researchProblem
+    ) {
+      const cachedModel = existingAnalysis.structuredSummary?.model || existingAnalysis.aiModel || aiService.getSummaryModel();
+      const cachedProvider =
+        existingAnalysis.structuredSummary?.provider ||
+        existingAnalysis.aiProvider ||
+        inferProviderFromModel(cachedModel);
+      return res.status(200).json({
+        message: 'Retrieved cached structured summary',
+        paperId: paper._id,
+        structuredSummary: existingAnalysis.structuredSummary,
+        summaryStatus: 'COMPLETED',
+        aiProvider: cachedProvider,
+        aiModel: cachedModel,
+        tokenUsage: existingAnalysis.tokenUsage || null,
+        fallbackUsed: false,
+        cached: true,
+      });
+    }
+
+    inFlightSummaryRequests.add(paperIdStr);
     try {
-      const { analysis, aiResult } = await generateAndPersistSummary(paper._id, paper.projectId, paper.extractedText.trim());
-      const usedModel = analysis.structuredSummary?.model || aiService.getActiveModel();
-      const usedProvider = aiResult?.provider || (usedModel?.toLowerCase().includes('gemini') ? 'gemini' : (usedModel?.toLowerCase().includes('llama') || usedModel?.toLowerCase().includes('groq') ? 'groq' : aiService.getActiveProvider()));
+      const { analysis, aiResult } = await generateAndPersistSummary(paper._id, paper.projectId, paper.extractedText.trim(), {
+        paperTitle: getCleanPaperTitle(paper),
+      });
+      const usedModel = analysis.structuredSummary?.model || analysis.aiModel || aiResult?.structuredSummary?.model || aiService.getSummaryModel();
+      const usedProvider = aiResult?.provider || analysis.structuredSummary?.provider || analysis.aiProvider || inferProviderFromModel(usedModel);
 
       res.status(200).json({
         message: 'Summary generated successfully',
@@ -587,14 +687,24 @@ exports.generateSummary = async (req, res) => {
         summaryStatus: analysis.summaryStatus,
         aiProvider: usedProvider,
         aiModel: usedModel,
+        tokenUsage: analysis.tokenUsage || aiResult?.tokenUsage || null,
         fallbackUsed: aiResult?.fallbackUsed || false,
+        primaryProvider: aiResult?.primaryProvider || usedProvider,
+        fallbackReason: aiResult?.fallbackReason || null,
+        chunksProcessed: aiResult?.chunksProcessed || 1,
+        cached: false,
       });
     } catch (err) {
       const statusCode = err.status || (err instanceof aiService.AIConfigurationError ? 503 : 502);
+      const safeError = aiService.sanitizeErrorMessage(err.message) || 'Failed to generate summary';
       return res.status(statusCode).json({
-        error: err.message || 'Failed to generate summary',
-        summaryStatus: 'FAILED',
+        error: safeError,
+        code: err.code || 'AI_SUMMARY_FAILED',
+        summaryStatus: err.existingSummaryPreserved ? 'COMPLETED' : 'FAILED',
+        existingSummaryPreserved: Boolean(err.existingSummaryPreserved),
       });
+    } finally {
+      inFlightSummaryRequests.delete(paperIdStr);
     }
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
@@ -619,10 +729,8 @@ exports.getSummary = async (req, res) => {
       });
     }
 
-    const usedModel = analysis.structuredSummary?.model;
-    const inferredProvider = usedModel
-      ? (usedModel.toLowerCase().includes('gemini') ? 'gemini' : (usedModel.toLowerCase().includes('llama') || usedModel.toLowerCase().includes('groq') ? 'groq' : aiService.getActiveProvider()))
-      : aiService.getActiveProvider();
+    const usedModel = analysis.structuredSummary?.model || analysis.aiModel;
+    const actualProvider = analysis.structuredSummary?.provider || analysis.aiProvider || (usedModel ? inferProviderFromModel(usedModel) : aiService.getSummaryProvider());
 
     res.status(200).json({
       paperId: paper._id,
@@ -630,8 +738,10 @@ exports.getSummary = async (req, res) => {
       structuredSummary: analysis.structuredSummary || null,
       summaryStatus: analysis.summaryStatus || 'NOT_STARTED',
       summaryError: analysis.summaryError || null,
-      aiProvider: inferredProvider,
-      aiModel: usedModel || aiService.getActiveModel(),
+      aiProvider: actualProvider,
+      aiModel: usedModel || aiService.getSummaryModel(),
+      tokenUsage: analysis.tokenUsage || null,
+      cached: Boolean(analysis.summaryStatus === 'COMPLETED' && analysis.structuredSummary?.researchProblem),
     });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });

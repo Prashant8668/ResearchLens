@@ -10,7 +10,7 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const bcrypt = require('bcrypt');
+const { setupFirebaseTokenMock } = require('./helpers/firebaseTestAuth');
 
 // --- Mock axios BEFORE requiring the app (FastAPI comms) ---
 jest.mock('axios');
@@ -40,23 +40,19 @@ beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-test-uploads-'));
   process.env.UPLOAD_DIR = tmpDir;
 
-  // Create users and get tokens
-  const salt = await bcrypt.genSalt(10);
-  const pass = await bcrypt.hash('Password123', salt);
+  // Create Firebase-authenticated users and tokens
+  token1 = 'firebase-p5-token-1';
+  token2 = 'firebase-p5-token-2';
+  setupFirebaseTokenMock({
+    [token1]: { uid: 'uid-p5-1', email: 'alice@test.com', name: 'Alice', email_verified: true },
+    [token2]: { uid: 'uid-p5-2', email: 'bob@test.com', name: 'Bob', email_verified: true },
+  });
 
-  const u1 = new User({ name: 'Alice', email: 'alice@test.com', password: pass });
-  await u1.save();
-  user1Id = u1._id;
+  const r1 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token1}`);
+  user1Id = new mongoose.Types.ObjectId(r1.body.user.id);
 
-  const u2 = new User({ name: 'Bob', email: 'bob@test.com', password: pass });
-  await u2.save();
-  user2Id = u2._id;
-
-  const r1 = await request(app).post('/api/auth/login').send({ email: 'alice@test.com', password: 'Password123' });
-  token1 = r1.body.token;
-
-  const r2 = await request(app).post('/api/auth/login').send({ email: 'bob@test.com', password: 'Password123' });
-  token2 = r2.body.token;
+  const r2 = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token2}`);
+  user2Id = new mongoose.Types.ObjectId(r2.body.user.id);
 
   // Create projects
   const p1 = new Project({ name: 'Project Alpha', userId: user1Id });

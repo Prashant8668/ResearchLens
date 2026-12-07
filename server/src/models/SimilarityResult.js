@@ -28,4 +28,6 @@ const similarityResultSchema = new mongoose.Schema({
   rawResults: { type: mongoose.Schema.Types.Mixed },
 }, { timestamps: true });
 
+similarityResultSchema.index({ projectId: 1, updatedAt: -1 });
+
 module.exports = mongoose.model('SimilarityResult', similarityResultSchema);

@@ -24,4 +24,8 @@ const paperSchema = new mongoose.Schema({
   extractedText: { type: String, default: null },
 }, { timestamps: true });
 
-module.exports = mongoose.model('Paper', paperSchema);
+paperSchema.index({ projectId: 1, status: 1 });
+paperSchema.index({ projectId: 1, createdAt: -1 });
+
+// Explicitly preserve collection name 'paper' used by existing records
+module.exports = mongoose.model('Paper', paperSchema, 'paper');

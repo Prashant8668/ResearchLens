@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useParams, useSearchParams, Link } from 'react-router-dom';
+import { useParams, useSearchParams, Link, useNavigate } from 'react-router-dom';
 import {
   FileText,
   Tag,
@@ -22,11 +22,13 @@ import {
   Lightbulb,
   ArrowRight,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { MetricCard } from '../components/MetricCard';
-import { fetchApi, API_BASE_URL } from '../utils/api';
+import { DeleteProjectModal } from '../components/DeleteProjectModal';
+import { fetchApi, API_BASE_URL, getAuthHeaders } from '../utils/api';
 import { generatePdfReport } from '../utils/generatePdfReport';
 
 const cleanPaperTitle = (paper) => {
@@ -62,6 +64,11 @@ export default function AnalysisDashboard() {
 
   // Phase 13: Plagiarism Checker summary state
   const [plagiarismSummary, setPlagiarismSummary] = useState(null);
+
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [isDeletingProject, setIsDeletingProject] = useState(false);
+  const [deleteProjectError, setDeleteProjectError] = useState(null);
+  const navigate = useNavigate();
 
   const loadSimilarityData = useCallback(
     async (isSilent = false) => {
@@ -206,18 +213,19 @@ export default function AnalysisDashboard() {
     }
   };
 
-  const handleGenerateSummary = async (paperId) => {
-    if (!paperId) return;
+  const handleGenerateSummary = async (paperId, forceRegenerate = false) => {
+    if (!paperId || generatingSummaryId === paperId) return;
     setGeneratingSummaryId(paperId);
     setSummaryActionError(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
     try {
-      const token = localStorage.getItem('token');
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`${API_BASE_URL}/api/papers/${paperId}/summary`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
+        body: JSON.stringify({ forceRegenerate }),
+        signal: controller.signal,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -239,6 +247,12 @@ export default function AnalysisDashboard() {
               return {
                 ...pa,
                 structuredSummary: data.structuredSummary,
+                aiProvider: data.aiProvider,
+                aiModel: data.aiModel,
+                tokenUsage: data.tokenUsage || null,
+                summaryCached: Boolean(data.cached),
+                fallbackUsed: Boolean(data.fallbackUsed),
+                primaryProvider: data.primaryProvider || data.aiProvider,
                 summaryStatus: 'COMPLETED',
                 summaryError: null,
               };
@@ -251,6 +265,12 @@ export default function AnalysisDashboard() {
             {
               paperId,
               structuredSummary: data.structuredSummary,
+              aiProvider: data.aiProvider,
+              aiModel: data.aiModel,
+              tokenUsage: data.tokenUsage || null,
+              summaryCached: Boolean(data.cached),
+              fallbackUsed: Boolean(data.fallbackUsed),
+              primaryProvider: data.primaryProvider || data.aiProvider,
               summaryStatus: 'COMPLETED',
               summaryError: null,
             },
@@ -260,8 +280,13 @@ export default function AnalysisDashboard() {
         return { ...prev, paperAnalyses: updated };
       });
     } catch (err) {
-      setSummaryActionError(err.message || 'Failed to generate structured summary');
+      if (err.name === 'AbortError') {
+        setSummaryActionError('AI summary request timed out while waiting for the provider. Please retry.');
+      } else {
+        setSummaryActionError(err.message || 'Failed to generate structured summary');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setGeneratingSummaryId(null);
     }
   };
@@ -339,25 +364,49 @@ export default function AnalysisDashboard() {
     : (summaryTargetAnalysis?.summaryStatus || 'NOT_STARTED');
   const summaryErrorMessage = summaryActionError || summaryTargetAnalysis?.summaryError;
 
-  const activeProvider = analysis?.aiProvider || 'groq';
-  const activeModel = analysis?.aiModel || (activeProvider === 'groq' ? 'openai/gpt-oss-120b' : (activeProvider === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o'));
-  const activeModelBadge = structuredSummary?.model || activeModel;
-
-  const formatModelLabel = (modelStr) => {
-    if (!modelStr) return 'Groq AI';
+  const inferProviderClient = (modelStr) => {
+    if (!modelStr) return 'gemini';
     const lower = modelStr.toLowerCase();
-    if (lower.includes('gpt-oss-120b')) return 'Groq (GPT-OSS 120B)';
-    if (lower.includes('gpt-oss-20b')) return 'Groq (GPT-OSS 20B)';
-    if (lower.includes('qwen')) return 'Groq (Qwen 27B)';
-    if (lower.includes('llama-3.3-70b')) return 'Groq (Llama 3.3 70B)';
-    if (lower.includes('llama-3.1-8b')) return 'Groq (Llama 3.1 8B)';
-    if (lower.includes('llama') || lower.includes('mixtral')) return `Groq (${modelStr})`;
-    if (lower.includes('gemini-2.5-flash')) return 'Gemini 2.5 Flash';
-    if (lower.includes('gemini-1.5-pro')) return 'Gemini 1.5 Pro';
-    if (lower.includes('gemini-1.5-flash')) return 'Gemini 1.5 Flash';
-    if (lower.includes('gemini')) return 'Google Gemini';
-    if (lower.includes('gpt-4o')) return 'GPT-4o';
-    return modelStr;
+    if (lower.includes('gemini')) return 'gemini';
+    if (lower.includes('llama') || lower.includes('mixtral') || lower.includes('qwen') || lower.includes('groq') || lower.includes('gpt-oss')) return 'groq';
+    if (lower.includes('gpt-4') || lower.includes('openai')) return 'openai';
+    return 'gemini';
+  };
+
+  const activeProvider = analysis?.summaryProvider || analysis?.aiProvider || 'groq';
+  const activeModel = analysis?.summaryModel || analysis?.aiModel || (activeProvider === 'groq' ? 'openai/gpt-oss-120b' : (activeProvider === 'gemini' ? 'gemini-3-flash-preview' : 'gpt-4o'));
+
+  // Resolve actual provider and model for selected paper (prioritize completed summary data)
+  const docActualProvider = summaryTargetAnalysis?.aiProvider || structuredSummary?.provider || (structuredSummary?.model ? inferProviderClient(structuredSummary.model) : null);
+  const effectiveProvider = docActualProvider || activeProvider;
+  const effectiveModel = structuredSummary?.model || activeModel;
+
+  const formatModelLabel = (modelStr, providerStr) => {
+    const prov = (providerStr || '').toLowerCase();
+    const model = (modelStr || '').toLowerCase();
+
+    // Gemini models
+    if (model.includes('gemini-3.8-flash')) return 'Gemini 3.8 Flash';
+    if (model.includes('gemini-2.5-flash')) return 'Gemini 2.5 Flash';
+    if (model.includes('gemini-2.0-flash')) return 'Gemini 2.0 Flash';
+    if (model.includes('gemini-1.5-pro')) return 'Gemini 1.5 Pro';
+    if (model.includes('gemini-1.5-flash')) return 'Gemini 1.5 Flash';
+    if (prov === 'gemini' || model.includes('gemini')) return 'Google Gemini';
+
+    // Groq models
+    if (model.includes('gpt-oss-120b')) return 'Groq (GPT-OSS 120B)';
+    if (model.includes('gpt-oss-20b')) return 'Groq (GPT-OSS 20B)';
+    if (model.includes('qwen')) return 'Groq (Qwen 27B)';
+    if (model.includes('llama-3.3-70b')) return 'Groq (Llama 3.3 70B)';
+    if (model.includes('llama-3.1-8b')) return 'Groq (Llama 3.1 8B)';
+    if (prov === 'groq' || model.includes('llama') || model.includes('mixtral')) return `Groq (${modelStr || 'AI'})`;
+
+    // OpenAI models
+    if (model.includes('gpt-4o')) return 'GPT-4o';
+    if (prov === 'openai') return `OpenAI (${modelStr || 'GPT-4o'})`;
+
+    if (modelStr) return modelStr;
+    return prov === 'gemini' ? 'Gemini 3.8 Flash' : (prov === 'groq' ? 'Groq AI' : 'AI Summary');
   };
 
   const currentDisplayName = cleanPaperTitle(summaryTargetPaper);
@@ -500,6 +549,19 @@ export default function AnalysisDashboard() {
               <FileText size={14} /> View Full Report
             </Button>
           </Link>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            className="flex items-center gap-1.5 text-xs hover:text-red-400 hover:border-red-500/40"
+            onClick={() => {
+              setDeleteProjectError(null);
+              setIsDeleteModalOpen(true);
+            }}
+            aria-label="Delete project"
+          >
+            <Trash2 size={14} /> Delete
+          </Button>
         </div>
       </div>
 
@@ -873,8 +935,8 @@ export default function AnalysisDashboard() {
                 <h2 className="text-xl font-bold text-text-primary tracking-tight">
                   AI-Powered Structured Summary
                 </h2>
-                <span className="text-[11px] font-semibold uppercase tracking-wider bg-violet-500/15 text-violet-300 border border-violet-500/30 px-2.5 py-0.5 rounded-full">
-                  {formatModelLabel(activeModelBadge)}
+                <span className="text-[11px] font-semibold uppercase tracking-wider bg-violet-500/15 text-violet-300 border border-violet-500/30 px-2.5 py-0.5 rounded-full" id="ai-provider-badge">
+                  {formatModelLabel(effectiveModel, effectiveProvider)}
                 </span>
               </div>
               <p className="text-xs text-text-muted mt-0.5">
@@ -909,7 +971,7 @@ export default function AnalysisDashboard() {
                 variant={structuredSummary ? 'secondary' : 'primary'}
                 size="sm"
                 className="flex items-center gap-2 text-xs"
-                onClick={() => handleGenerateSummary(summaryTargetPaper._id)}
+                onClick={() => handleGenerateSummary(summaryTargetPaper._id, Boolean(structuredSummary))}
                 disabled={summaryStatus === 'GENERATING'}
               >
                 {summaryStatus === 'GENERATING' ? (
@@ -939,20 +1001,20 @@ export default function AnalysisDashboard() {
               <Sparkles size={18} className="text-brand-bright absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
             </div>
             <h4 className="text-base font-bold text-text-primary mb-1">
-              Analyzing Document with {formatModelLabel(activeModelBadge)}
+              Analyzing Document with {formatModelLabel(effectiveModel, effectiveProvider)}
             </h4>
             <p className="text-xs text-text-muted max-w-sm">
               Extracting research problem, objectives, methodology, key findings, and limitations from {currentDisplayName}…
             </p>
           </div>
-        ) : summaryStatus === 'FAILED' || summaryErrorMessage ? (
+        ) : (!structuredSummary && (summaryStatus === 'FAILED' || summaryErrorMessage)) ? (
           <div className="p-5 rounded-xl bg-red-500/10 border border-red-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <AlertCircle size={20} className="text-red-400 shrink-0 mt-0.5" />
               <div>
                 <p className="text-sm font-bold text-red-300">
                   {summaryErrorMessage && (summaryErrorMessage.includes('API_KEY') || summaryErrorMessage.includes('key is not configured'))
-                    ? `${activeProvider === 'gemini' ? 'Gemini' : 'OpenAI'} Configuration Required`
+                    ? `${effectiveProvider === 'gemini' ? 'Gemini' : effectiveProvider === 'groq' ? 'Groq' : 'OpenAI'} Configuration Required`
                     : summaryErrorMessage && (summaryErrorMessage.includes('quota') || summaryErrorMessage.includes('credits') || summaryErrorMessage.includes('billing'))
                     ? 'AI Quota / Rate Limit Exceeded'
                     : 'Summarization Encountered an Issue'}
@@ -960,9 +1022,9 @@ export default function AnalysisDashboard() {
                 <p className="text-xs text-red-400/90 mt-0.5">{summaryErrorMessage || 'AI service error'}</p>
                 {summaryErrorMessage && (summaryErrorMessage.includes('API_KEY') || summaryErrorMessage.includes('key is not configured')) && (
                   <p className="text-[11px] text-text-muted mt-2">
-                    To enable live {formatModelLabel(activeModelBadge)} summarization: configure{' '}
+                    To enable live {formatModelLabel(effectiveModel, effectiveProvider)} summarization: configure{' '}
                     <code className="text-brand-bright bg-dark-bg px-1.5 py-0.5 rounded">
-                      {activeProvider === 'gemini' ? 'GEMINI_API_KEY=your_key' : 'OPENAI_API_KEY=your_key'}
+                      {effectiveProvider === 'gemini' ? 'GEMINI_API_KEY=your_key' : effectiveProvider === 'groq' ? 'GROQ_API_KEY=your_key' : 'OPENAI_API_KEY=your_key'}
                     </code>{' '}
                     in <code className="text-brand-bright bg-dark-bg px-1.5 py-0.5 rounded">server/.env</code> and restart the server.
                   </p>
@@ -974,7 +1036,8 @@ export default function AnalysisDashboard() {
                 variant="secondary"
                 size="sm"
                 className="text-xs border-red-500/30 text-red-300 hover:bg-red-500/20 shrink-0"
-                onClick={() => handleGenerateSummary(summaryTargetPaper._id)}
+                onClick={() => handleGenerateSummary(summaryTargetPaper._id, true)}
+                disabled={summaryStatus === 'GENERATING'}
               >
                 Retry Summary
               </Button>
@@ -1002,13 +1065,50 @@ export default function AnalysisDashboard() {
                 className="flex items-center gap-2 px-5 shadow-sm"
                 onClick={() => handleGenerateSummary(summaryTargetPaper._id)}
               >
-                <Sparkles size={16} /> Generate AI Summary ({formatModelLabel(activeModelBadge)})
+                <Sparkles size={16} /> Generate AI Summary ({formatModelLabel(effectiveModel, effectiveProvider)})
               </Button>
             )}
           </div>
         ) : (
-          /* 5 Structured Sections Display */
+          /* Structured Sections Display */
           <div className="space-y-6">
+            {summaryErrorMessage && (
+              <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle size={18} className="text-red-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-xs font-bold text-red-300">
+                      Regeneration failed — showing preserved cached summary
+                    </p>
+                    <p className="text-xs text-red-400/90 mt-0.5">{summaryErrorMessage}</p>
+                  </div>
+                </div>
+                {summaryTargetPaper && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="text-xs border-red-500/30 text-red-300 hover:bg-red-500/20 shrink-0"
+                    onClick={() => handleGenerateSummary(summaryTargetPaper._id, true)}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {structuredSummary.researchTitle && (
+              <div className="px-4 py-3 rounded-xl bg-dark-elevated/70 border border-dark-border flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold text-text-muted uppercase tracking-wider block">
+                    Research Title
+                  </span>
+                  <p className="text-sm font-semibold text-text-primary truncate" title={structuredSummary.researchTitle}>
+                    {structuredSummary.researchTitle}
+                  </p>
+                </div>
+              </div>
+            )}
+
             {/* 1. Research Problem & 2. Objective Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               {/* Research Problem */}
@@ -1100,10 +1200,59 @@ export default function AnalysisDashboard() {
               </div>
             </div>
 
+            {/* Optional Enriched Sections (Dataset Context, Conclusion, Future Scope) */}
+            {(structuredSummary.datasetContext || structuredSummary.conclusion || (structuredSummary.futureScope && structuredSummary.futureScope.length > 0)) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                {structuredSummary.datasetContext && (
+                  <div className="p-5 rounded-xl bg-dark-elevated border border-dark-border flex flex-col">
+                    <h4 className="text-xs font-bold text-text-primary uppercase tracking-wider mb-2">
+                      Dataset &amp; Study Context
+                    </h4>
+                    <p className="text-sm text-text-secondary leading-relaxed flex-1">
+                      {structuredSummary.datasetContext}
+                    </p>
+                  </div>
+                )}
+
+                {structuredSummary.conclusion && (
+                  <div className="p-5 rounded-xl bg-dark-elevated border border-dark-border flex flex-col">
+                    <h4 className="text-xs font-bold text-text-primary uppercase tracking-wider mb-2">
+                      Conclusion
+                    </h4>
+                    <p className="text-sm text-text-secondary leading-relaxed flex-1">
+                      {structuredSummary.conclusion}
+                    </p>
+                  </div>
+                )}
+
+                {Array.isArray(structuredSummary.futureScope) && structuredSummary.futureScope.length > 0 && (
+                  <div className="p-5 rounded-xl bg-dark-elevated border border-dark-border flex flex-col md:col-span-2">
+                    <h4 className="text-xs font-bold text-text-primary uppercase tracking-wider mb-2.5">
+                      Future Scope
+                    </h4>
+                    <ul className="space-y-2 flex-1">
+                      {structuredSummary.futureScope.map((item, idx) => (
+                        <li key={idx} className="flex items-start gap-2.5 text-sm text-text-secondary leading-relaxed">
+                          <span className="w-1.5 h-1.5 rounded-full bg-brand-primary mt-2 shrink-0" />
+                          <span>{item}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Summary Metadata Footer */}
-            <div className="pt-4 border-t border-dark-border/60 flex items-center justify-between text-[11px] text-text-muted">
+            <div className="pt-4 border-t border-dark-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-text-muted">
               <span>
-                Generated by {formatModelLabel(structuredSummary.model || activeModelBadge)}
+                Generated by {formatModelLabel(structuredSummary.model || effectiveModel, effectiveProvider)}
+                {summaryTargetAnalysis?.fallbackUsed && (
+                  <> (Gemini fallback)</>
+                )}
+                {summaryTargetAnalysis?.tokenUsage?.totalTokens != null && (
+                  <> · {summaryTargetAnalysis.tokenUsage.totalTokens.toLocaleString()} tokens</>
+                )}
                 {structuredSummary.generatedAt && (
                   <> · {new Date(structuredSummary.generatedAt).toLocaleString()}</>
                 )}
@@ -1166,6 +1315,33 @@ export default function AnalysisDashboard() {
           </div>
         )}
       </Card>
+
+      <DeleteProjectModal
+        project={isDeleteModalOpen ? project : null}
+        isDeleting={isDeletingProject}
+        error={deleteProjectError}
+        onCancel={() => {
+          if (!isDeletingProject) {
+            setDeleteProjectError(null);
+            setIsDeleteModalOpen(false);
+          }
+        }}
+        onConfirm={async () => {
+          if (isDeletingProject) return;
+          setIsDeletingProject(true);
+          setDeleteProjectError(null);
+          try {
+            await fetchApi(`/api/projects/${projectId}`, { method: 'DELETE' });
+            navigate('/dashboard', {
+              replace: true,
+              state: { notification: 'Research project deleted successfully.' },
+            });
+          } catch (err) {
+            setDeleteProjectError(err.message || 'Failed to delete project');
+            setIsDeletingProject(false);
+          }
+        }}
+      />
     </div>
   );
 }

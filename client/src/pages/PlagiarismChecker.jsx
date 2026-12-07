@@ -23,7 +23,7 @@ import {
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
-import { fetchApi, API_BASE_URL } from '../utils/api';
+import { fetchApi, API_BASE_URL, getAuthHeaders } from '../utils/api';
 
 const MAX_PDF_SIZE_MB = 25;
 const MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024;
@@ -390,12 +390,10 @@ export default function PlagiarismChecker() {
       formData.append('excludeQuotes', String(excludeQuotes));
       formData.append('excludeReferences', String(excludeReferences));
 
-      const token = localStorage.getItem('token') || '';
+      const headers = await getAuthHeaders();
       const response = await fetch(`${API_BASE_URL}/api/projects/${projectId}/plagiarism/scan`, {
         method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + token,
-        },
+        headers,
         body: formData,
       });
 

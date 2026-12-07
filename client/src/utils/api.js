@@ -1,29 +1,69 @@
+import { auth } from '../config/firebase';
+
 export const API_BASE_URL = (import.meta.env.VITE_API_URL && import.meta.env.VITE_API_URL.trim() !== '')
   ? import.meta.env.VITE_API_URL.replace(/\/$/, '')
   : 'http://localhost:5000';
 
+export const getAuthToken = async (forceRefresh = false) => {
+  if (auth?.currentUser) {
+    return auth.currentUser.getIdToken(forceRefresh);
+  }
+  return null;
+};
+
+export const getAuthHeaders = async (extraHeaders = {}, forceRefresh = false) => {
+  const token = await getAuthToken(forceRefresh);
+  return {
+    ...(token && { Authorization: 'Bearer ' + token }),
+    ...extraHeaders,
+  };
+};
+
 export const fetchApi = async (endpoint, options = {}) => {
-  const token = localStorage.getItem('token');
+  const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+  const authHeaders = await getAuthHeaders(
+    isFormData ? {} : { 'Content-Type': 'application/json' }
+  );
   const headers = {
-    'Content-Type': 'application/json',
-    ...(token && { 'Authorization': 'Bearer ' + token }),
+    ...authHeaders,
     ...options.headers,
   };
-  
-  let response;
-  try {
-    const url = endpoint.startsWith('http') ? endpoint : `${API_BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
-    response = await fetch(url, {
-      ...options,
-      headers,
-    });
-  } catch (err) {
-    if (err.name === 'TypeError' && err.message.toLowerCase().includes('fetch')) {
-      throw new Error(`Unable to reach server. Please ensure the backend server is running.`);
+
+  const url = endpoint.startsWith('http')
+    ? endpoint
+    : `${API_BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
+
+  const executeFetch = async (reqHeaders) => {
+    try {
+      return await fetch(url, {
+        ...options,
+        headers: reqHeaders,
+      });
+    } catch (err) {
+      if (err.name === 'TypeError' && err.message.toLowerCase().includes('fetch')) {
+        throw new Error('Unable to reach server. Please ensure the backend server is running.');
+      }
+      throw err;
     }
-    throw err;
+  };
+
+  let response = await executeFetch(headers);
+
+  // If 401 with an active Firebase user, refresh the Firebase ID token once and retry
+  if (response.status === 401 && auth?.currentUser && !endpoint.includes('/auth/')) {
+    try {
+      const refreshedHeaders = await getAuthHeaders(
+        isFormData ? {} : { 'Content-Type': 'application/json' },
+        true
+      );
+      response = await executeFetch({ ...refreshedHeaders, ...options.headers });
+    } catch (_) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+      window.dispatchEvent(new Event('auth:expired'));
+    }
   }
-  
+
   let data = null;
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
@@ -35,8 +75,7 @@ export const fetchApi = async (endpoint, options = {}) => {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && !endpoint.includes('/auth/login') && !endpoint.includes('/auth/register')) {
-      // Clear invalid/expired session data so user can re-authenticate cleanly
+    if (response.status === 401 && !auth?.currentUser) {
       localStorage.removeItem('token');
       localStorage.removeItem('user');
       window.dispatchEvent(new Event('auth:expired'));

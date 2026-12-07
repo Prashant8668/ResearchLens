@@ -1,23 +1,23 @@
 
-import React, { useContext } from 'react';
+import React from 'react';
 import { Link, useLocation, useParams, useNavigate } from 'react-router-dom';
 import { Search, LayoutDashboard, TrendingUp, AlertTriangle, Compass, Lightbulb, FileText, Upload, User, LogOut, X, ShieldCheck } from 'lucide-react';
 import { clsx } from 'clsx';
-import { AuthContext } from '../contexts/AuthContext';
+import { useAuth } from '../hooks/useAuth';
 
 export function Sidebar({ isMobileOpen, onClose }) {
   const location = useLocation();
   const { projectId } = useParams();
-  const { user, logout } = useContext(AuthContext);
+  const { user, logout } = useAuth();
   const navigate = useNavigate();
   
   const isActive = (path) => location.pathname.includes(path);
 
-  const handleLogout = (e) => {
+  const handleLogout = async (e) => {
     e.preventDefault();
-    logout();
+    await logout();
     if (onClose) onClose();
-    navigate('/');
+    navigate('/login');
   };
 
   const basePath = projectId ? `/projects/${projectId}` : '';

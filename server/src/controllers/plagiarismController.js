@@ -191,6 +191,7 @@ exports.startScan = async (req, res) => {
       const scan = new PlagiarismScan({
         projectId,
         userId,
+        firebaseUid: req.user?.uid || null,
         comparisonMode: 'TWO_GROUP',
         paper1Group: paper1List,
         paper2Group: paper2List,
@@ -464,6 +465,7 @@ exports.startScan = async (req, res) => {
     const scan = new PlagiarismScan({
       projectId,
       userId,
+      firebaseUid: req.user?.uid || null,
       comparisonMode: hasCustomPairs ? 'CUSTOM_PAIRS' : (isPairwise ? 'PAIRWISE' : 'PROJECT_CORPUS'),
       submittedPaperId: !isPairwise && !selectedPapersList[0].isUploaded ? selectedPapersList[0].id : null,
       paperTitle,

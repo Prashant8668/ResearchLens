@@ -48,4 +48,6 @@ const gapResultSchema = new mongoose.Schema({
   gapDescription: { type: String },
 }, { timestamps: true });
 
+gapResultSchema.index({ projectId: 1, confidenceScore: -1, createdAt: -1 });
+
 module.exports = mongoose.model('GapResult', gapResultSchema);

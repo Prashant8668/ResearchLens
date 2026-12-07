@@ -66,6 +66,11 @@ const plagiarismScanSchema = new mongoose.Schema({
     required: true,
     index: true,
   },
+  firebaseUid: {
+    type: String,
+    default: null,
+    index: true,
+  },
   submittedPaperId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Paper',
@@ -170,7 +175,8 @@ const plagiarismScanSchema = new mongoose.Schema({
   },
 }, { timestamps: true });
 
-// Compound index for querying project scan history quickly
+// Compound indexes for querying project scan history and active scans quickly
 plagiarismScanSchema.index({ projectId: 1, createdAt: -1 });
+plagiarismScanSchema.index({ userId: 1, status: 1 });
 
 module.exports = mongoose.model('PlagiarismScan', plagiarismScanSchema);

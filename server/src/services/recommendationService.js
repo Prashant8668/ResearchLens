@@ -257,19 +257,9 @@ Output raw JSON only. No markdown formatting.`;
 
   const userPrompt = `Analyzed Papers (${papersPayload.length}):\n${JSON.stringify(papersPayload, null, 2)}\n\nValidated Gaps (${gapsPayload.length}):\n${JSON.stringify(gapsPayload, null, 2)}`;
 
-  let parsed = null;
-  const provider = aiService.getActiveProvider();
-
-  if (provider === 'gemini') {
-    const res = await aiService.callGemini(userPrompt, systemPrompt);
-    parsed = res.parsed;
-  } else if (provider === 'openai') {
-    const res = await aiService.callOpenAI([
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt }
-    ]);
-    parsed = res.parsed;
-  }
+  const aiResponse = await aiService.generateJsonWithAI({ prompt: userPrompt, systemInstruction: systemPrompt });
+  const parsed = aiResponse.parsed;
+  const provider = aiResponse.provider || aiService.getActiveProvider();
 
   if (!parsed || !Array.isArray(parsed.recommendations) || parsed.recommendations.length === 0) {
     throw new Error('AI output did not contain valid recommendations array');
@@ -423,7 +413,7 @@ async function generateRecommendationsForProject(projectId, options = {}) {
   if (aiService.isConfigured() && !options.deterministicOnly) {
     try {
       finalRecs = await synthesizeRecommendationsWithAI(project, papersWithDetails, gaps);
-      usedProvider = aiService.getActiveProvider();
+      usedProvider = finalRecs?.[0]?.provenance?.generatedBy || aiService.getActiveProvider();
     } catch (aiErr) {
       console.warn('AI Recommendation Synthesis fallback to deterministic engine:', aiErr.message);
       finalRecs = generateDeterministicRecommendations(project, papersWithDetails, gaps);

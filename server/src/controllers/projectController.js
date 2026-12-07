@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const Project = require('../models/Project');
 const Paper = require('../models/Paper');
 const PaperAnalysis = require('../models/PaperAnalysis');
@@ -5,6 +7,8 @@ const SimilarityResult = require('../models/SimilarityResult');
 const TrendResult = require('../models/TrendResult');
 const GapResult = require('../models/GapResult');
 const Recommendation = require('../models/Recommendation');
+const PlagiarismScan = require('../models/PlagiarismScan');
+const { UPLOAD_DIR } = require('../middleware/upload');
 const aiService = require('../services/aiService');
 const axios = require('axios');
 const mongoose = require('mongoose');
@@ -30,11 +34,14 @@ exports.createProject = [
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
-    
+
     try {
+      const { name, domain } = req.body;
       const project = new Project({
-        ...req.body,
-        userId: req.user.id // Force ownership to the authenticated user
+        name,
+        ...(domain !== undefined ? { domain } : {}),
+        userId: req.user.id, // Force ownership to the authenticated user (ignore any client-supplied userId)
+        firebaseUid: req.user.uid || null
       });
       const saved = await project.save();
       res.status(201).json(saved);
@@ -49,7 +56,7 @@ exports.getProjectById = async (req, res) => {
     const project = await Project.findById(req.params.id);
     if (!project) return res.status(404).json({ error: 'Project not found' });
     if (!enforceOwnership(project, req.user.id)) return res.status(403).json({ error: 'Forbidden' });
-    
+
     res.status(200).json(project);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -960,9 +967,8 @@ exports.getReport = async (req, res) => {
       keywords: cleanReportKeywords(selectedAnalysis?.extractedKeywords),
       structuredSummary: selectedAnalysis?.structuredSummary || null,
       summaryStatus: selectedAnalysis?.summaryStatus || 'NOT_STARTED',
-      summaryError: selectedAnalysis?.summaryError || null,
-      aiProvider: aiService.getActiveProvider(),
-      aiModel: aiService.getActiveModel(),
+      aiProvider: selectedAnalysis?.structuredSummary?.provider || selectedAnalysis?.aiProvider || aiService.getActiveProvider(),
+      aiModel: selectedAnalysis?.structuredSummary?.model || aiService.getActiveModel(),
       similarityScreening: latestSimilarity ? {
         researchIdea: latestSimilarity.researchIdea || latestSimilarity.targetTopic,
         similarityScore: latestSimilarity.similarityScore ?? (latestSimilarity.overallSimilarityScore / 100),
@@ -1047,6 +1053,138 @@ exports.getReport = async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Server error generating report' });
+  }
+};
+
+/**
+ * Resolve the active upload directory consistently with multer upload middleware.
+ */
+const resolveUploadDir = () => {
+  if (!process.env.UPLOAD_DIR) return UPLOAD_DIR;
+  return path.isAbsolute(process.env.UPLOAD_DIR)
+    ? path.resolve(process.env.UPLOAD_DIR)
+    : path.resolve(path.join(__dirname, '..', '..', '..', process.env.UPLOAD_DIR));
+};
+
+/**
+ * DELETE /api/projects/:id
+ * Securely delete an authenticated user's project, its exclusive child records,
+ * and exclusive uploaded PDF files without disturbing shared files or other users' data.
+ */
+exports.deleteProject = async (req, res) => {
+  try {
+    const projectId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(projectId)) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    const project = await Project.findById(projectId);
+    if (!project) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    if (
+      !enforceOwnership(project, req.user.id) ||
+      (project.firebaseUid && req.user.uid && project.firebaseUid !== req.user.uid)
+    ) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const projectPapers = await Paper.find({ projectId: project._id }).select('storedFilename');
+    const projectScans = await PlagiarismScan.find({ projectId: project._id }).select(
+      'paper1Group paper2Group selectedPapers'
+    );
+
+    const candidateFilenames = new Set();
+    for (const p of projectPapers) {
+      if (p.storedFilename && typeof p.storedFilename === 'string') {
+        const safeName = path.basename(p.storedFilename.trim());
+        if (safeName) candidateFilenames.add(safeName);
+      }
+    }
+    for (const scan of projectScans) {
+      const scanLists = [scan.paper1Group, scan.paper2Group, scan.selectedPapers];
+      for (const list of scanLists) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (item?.isUploaded && item?.filename && typeof item.filename === 'string') {
+            const safeName = path.basename(item.filename.trim());
+            if (safeName) candidateFilenames.add(safeName);
+          }
+        }
+      }
+    }
+
+    const [
+      analysesDel,
+      similarityDel,
+      trendsDel,
+      gapsDel,
+      recsDel,
+      scansDel,
+      papersDel,
+    ] = await Promise.all([
+      PaperAnalysis.deleteMany({ projectId: project._id }),
+      SimilarityResult.deleteMany({ projectId: project._id }),
+      TrendResult.deleteMany({ projectId: project._id }),
+      GapResult.deleteMany({ projectId: project._id }),
+      Recommendation.deleteMany({ projectId: project._id }),
+      PlagiarismScan.deleteMany({ projectId: project._id }),
+      Paper.deleteMany({ projectId: project._id }),
+    ]);
+
+    const projectDel = await Project.deleteOne({ _id: project._id, userId: req.user.id });
+    if (projectDel.deletedCount === 0) {
+      return res.status(404).json({ error: 'Project not found' });
+    }
+
+    const uploadDir = path.resolve(resolveUploadDir());
+    let filesRemoved = 0;
+
+    for (const safeName of candidateFilenames) {
+      const referencedByOtherPaper = await Paper.exists({ storedFilename: safeName });
+      if (referencedByOtherPaper) continue;
+
+      const referencedByOtherScan = await PlagiarismScan.exists({
+        $or: [
+          { 'paper1Group.filename': safeName },
+          { 'paper2Group.filename': safeName },
+          { 'selectedPapers.filename': safeName },
+        ],
+      });
+      if (referencedByOtherScan) continue;
+
+      const fullPath = path.resolve(uploadDir, safeName);
+      if (!fullPath.startsWith(uploadDir + path.sep)) continue;
+
+      if (fs.existsSync(fullPath)) {
+        try {
+          fs.unlinkSync(fullPath);
+          filesRemoved += 1;
+        } catch (fileErr) {
+          console.warn('Could not remove file for deleted project', project._id, ':', fileErr.message);
+        }
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Project deleted successfully',
+      id: project._id,
+      deletedCounts: {
+        papers: papersDel.deletedCount || 0,
+        paperAnalyses: analysesDel.deletedCount || 0,
+        similarityResults: similarityDel.deletedCount || 0,
+        trendResults: trendsDel.deletedCount || 0,
+        gapResults: gapsDel.deletedCount || 0,
+        recommendations: recsDel.deletedCount || 0,
+        plagiarismScans: scansDel.deletedCount || 0,
+        filesRemoved,
+      },
+    });
+  } catch (error) {
+    console.error('deleteProject error:', error);
+    return res.status(500).json({ error: 'Server error deleting project' });
   }
 };
 

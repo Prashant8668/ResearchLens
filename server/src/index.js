@@ -12,77 +12,92 @@ const app = require('./app');
 
 const PORT = process.env.PORT || 5000;
 
+let mongoServer = null;
+let server = null;
+
+const connectDatabase = async () => {
+  const mongoUri = (process.env.MONGODB_URI || '').trim();
+  const isTestEnv = process.env.NODE_ENV === 'test';
+
+  if (mongoUri) {
+    await mongoose.connect(mongoUri, {
+      serverSelectionTimeoutMS: 5000,
+      maxPoolSize: 20,
+    });
+    const dbName = mongoose.connection.name || mongoose.connection.db?.databaseName || 'researchlens';
+    console.log(`Connected to MongoDB (database: ${dbName})`);
+    return { mode: 'mongodb', dbName };
+  }
+
+  if (isTestEnv) {
+    const { MongoMemoryServer } = require('mongodb-memory-server');
+    mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
+    const uri = mongoServer.getUri();
+    await mongoose.connect(uri);
+    console.log('Connected to in-memory MongoDB (test mode)');
+    return { mode: 'memory-test', dbName: mongoose.connection.name };
+  }
+
+  throw new Error(
+    'MONGODB_URI is required outside NODE_ENV=test. Configure MONGODB_URI in server/.env (e.g. mongodb://127.0.0.1:27017/researchlens).'
+  );
+};
+
 const startServer = async () => {
+  mongoose.connection.on('error', (err) => {
+    console.error('[MongoDB] Connection error:', err.message);
+  });
+
+  mongoose.connection.on('disconnected', () => {
+    console.warn('[MongoDB] Disconnected');
+  });
+
   try {
-    let connected = false;
-    if (process.env.MONGODB_URI) {
-      try {
-        await mongoose.connect(process.env.MONGODB_URI);
-        console.log('Connected to MongoDB via MONGODB_URI');
-        connected = true;
-      } catch (err) {
-        console.warn('Failed to connect to MONGODB_URI, falling back to in-memory MongoDB:', err.message);
-      }
-    }
+    const aiService = require('./services/aiService');
+    const aiConfigStatus = aiService.validateConfiguration();
+    console.log(
+      `[AI Config] primary=${aiConfigStatus.primaryProvider} (${aiConfigStatus.primaryModel}, configured=${aiConfigStatus.primaryConfigured}), fallback=${aiConfigStatus.fallbackProvider || 'none'} (${aiConfigStatus.fallbackModel || 'n/a'}, configured=${aiConfigStatus.fallbackConfigured}), summaryPrimary=${aiConfigStatus.summaryPrimaryProvider} (${aiConfigStatus.summaryPrimaryModel}, configured=${aiConfigStatus.summaryPrimaryConfigured}), summaryFallback=${aiConfigStatus.summaryFallbackProvider || 'none'} (${aiConfigStatus.summaryFallbackModel || 'n/a'}, configured=${aiConfigStatus.summaryFallbackConfigured}), timeoutMs=${aiConfigStatus.timeoutMs}, maxRetries=${aiConfigStatus.maxRetries}`
+    );
+    aiConfigStatus.warnings.forEach((w) => console.warn('[AI Config Warning]', w));
+    aiConfigStatus.errors.forEach((e) => console.error('[AI Config Error]', e));
 
-    if (!connected) {
-      console.log('Starting mongodb-memory-server fallback...');
-      const { MongoMemoryServer } = require('mongodb-memory-server');
-      const mongoServer = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
-      const uri = mongoServer.getUri();
-      await mongoose.connect(uri);
-      console.log('Connected to in-memory MongoDB fallback');
+    await connectDatabase();
 
-      const fs = require('fs');
-      const backupPath = path.resolve(__dirname, '../db_backup.json');
-      if (fs.existsSync(backupPath)) {
-        try {
-          const raw = fs.readFileSync(backupPath, 'utf8');
-          const backupData = JSON.parse(raw);
-          const db = mongoose.connection.db;
-          for (const [colName, docs] of Object.entries(backupData)) {
-            if (Array.isArray(docs) && docs.length > 0) {
-              const convertedDocs = docs.map(doc => {
-                const copy = { ...doc };
-                if (copy._id && typeof copy._id === 'string') copy._id = new mongoose.Types.ObjectId(copy._id);
-                if (copy.userId && typeof copy.userId === 'string') copy.userId = new mongoose.Types.ObjectId(copy.userId);
-                if (copy.projectId && typeof copy.projectId === 'string') copy.projectId = new mongoose.Types.ObjectId(copy.projectId);
-                if (copy.paperId && typeof copy.paperId === 'string') copy.paperId = new mongoose.Types.ObjectId(copy.paperId);
-                return copy;
-              });
-              await db.collection(colName).insertMany(convertedDocs);
-            }
-          }
-          console.log('Restored user data into in-memory MongoDB fallback');
-
-          // Periodic automatic persistence for in-memory MongoDB fallback
-          setInterval(async () => {
-            try {
-              const db = mongoose.connection.db;
-              if (!db) return;
-              const cols = await db.listCollections().toArray();
-              const dump = {};
-              for (const col of cols) {
-                dump[col.name] = await db.collection(col.name).find({}).toArray();
-              }
-              fs.writeFileSync(backupPath, JSON.stringify(dump, null, 2));
-            } catch (e) {
-              // ignore background backup error
-            }
-          }, 30000);
-        } catch (restoreErr) {
-          console.warn('Backup restore warning:', restoreErr.message);
-        }
-      }
-    }
-    
-    app.listen(PORT, () => {
+    server = app.listen(PORT, () => {
       console.log('Server is running on port ' + PORT);
     });
+
+    server.on('error', (err) => {
+      console.error('Server listen error:', err.message);
+      process.exit(1);
+    });
+
+    const gracefulShutdown = async (signal) => {
+      console.log(`[Server] Received ${signal}, closing HTTP server and MongoDB connection...`);
+      try {
+        if (server) {
+          await new Promise((resolve) => server.close(resolve));
+        }
+        await mongoose.connection.close();
+        if (mongoServer) {
+          await mongoServer.stop();
+        }
+      } catch (err) {
+        console.error('[Server] Shutdown error:', err.message);
+      }
+      process.exit(0);
+    };
+
+    process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+    process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
   } catch (err) {
-    console.error('Fatal error during startup:', err);
+    console.error('Fatal database/startup error:', err.message);
     process.exit(1);
   }
 };
 
-startServer();
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { connectDatabase, startServer };

@@ -1,6 +1,6 @@
 const multer = require('multer');
 const path = require('path');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('crypto');
 const fs = require('fs');
 
 const MAX_FILE_SIZE_MB = parseInt(process.env.MAX_PDF_SIZE_MB || '25', 10);
@@ -21,7 +21,7 @@ const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, _file, cb) => {
     // Generate a UUID-based filename to prevent path traversal and collisions
-    const safeFilename = uuidv4() + '.pdf';
+    const safeFilename = randomUUID() + '.pdf';
     cb(null, safeFilename);
   },
 });
